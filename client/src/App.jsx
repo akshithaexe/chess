@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
-import { Chessboard } from "react-chessboard";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { Chess } from "chess.js";
 import io from "socket.io-client";
+import { ChessBoard } from "./components/ChessBoardGame";
 
 const SOCKET_URL = "http://localhost:3001";
 
@@ -11,6 +11,7 @@ function App() {
   const [isSearching, setIsSearching] = useState(false);
   const [playerColor, setPlayerColor] = useState(null);
   const [gameStarted, setGameStarted] = useState(false);
+  const [showGameLoading, setShowGameLoading] = useState(false);
   const [gameStatus, setGameStatus] = useState("idle");
   const [moveHistory, setMoveHistory] = useState([]);
   const [capturedPieces, setCapturedPieces] = useState({ white: [], black: [] });
@@ -37,63 +38,49 @@ function App() {
     });
 
     // Waiting for opponent
-    socketRef.current.on("waiting_for_opponent", (data) => {
+    socketRef.current.on("waiting-for-opponent", (data) => {
       setRoomId(data.roomId);
       setPlayerColor(data.color);
       setGameStatus("waiting");
     });
 
-    // Game starts when both players are ready
-    socketRef.current.on("game_start", (data) => {
-      setRoomId(data.roomId);
-      setPlayerColor(data.color);
-      setGameStarted(true);
+    // Game found - starting soon
+    socketRef.current.on("game-found", (data) => {
+      setRoomId(data.gameId);
+      setPlayerColor(data.playerColor);
+      setShowGameLoading(true);
+      setIsSearching(false);
+      // Start game after loading animation
+      setTimeout(() => {
+        setShowGameLoading(false);
+        setGameStarted(true);
+      }, 3000);
       setGameStatus("playing");
       setIsSearching(false);
-      setGame(new Chess());
+      setGame(new Chess(data.board));
       setMoveHistory([]);
       setCapturedPieces({ white: [], black: [] });
-      setWhiteTime(600);
-      setBlackTime(600);
     });
 
-    socketRef.current.on("receive_move", (data) => {
-      setGame((prevGame) => {
-        const newGame = new Chess(prevGame.fen());
-        const move = newGame.move(data.move);
-        if (move && move.captured) {
-          setCapturedPieces((prev) => ({
-            ...prev,
-            [move.color === "w" ? "white" : "black"]: [
-              ...prev[move.color === "w" ? "white" : "black"],
-              move.captured,
-            ],
-          }));
-        }
-        return newGame;
-      });
-      setMoveHistory((prev) => [...prev, data.move]);
+    // Move made by opponent
+    socketRef.current.on("move-made", (data) => {
+      setGame(new Chess(data.board));
+      setMoveHistory(data.moveHistory);
     });
 
-    socketRef.current.on("game_reset", () => {
-      setGame(new Chess());
-      setMoveHistory([]);
-      setCapturedPieces({ white: [], black: [] });
-      setWhiteTime(600);
-      setBlackTime(600);
-      setGameStatus("playing");
-    });
-
-    socketRef.current.on("game_over", (data) => {
-      setGameStatus(data.reason);
+    // Game completed
+    socketRef.current.on("game-completed", (data) => {
+      setGameStatus(`game_over_${data.reason}`);
       clearInterval(timerRef.current);
     });
 
-    socketRef.current.on("chat_message", (data) => {
+    // Chat message
+    socketRef.current.on("chat-message", (data) => {
       setMessages((prev) => [...prev, data]);
     });
 
-    socketRef.current.on("opponent_disconnected", () => {
+    // Opponent disconnected
+    socketRef.current.on("opponent-disconnected", () => {
       setGameStatus("opponent_disconnected");
       setGameStarted(false);
     });
@@ -133,7 +120,11 @@ function App() {
   const findGame = () => {
     setIsSearching(true);
     setGameStatus("searching");
-    socketRef.current?.emit("find_game");
+    socketRef.current?.emit("join-game-queue", {
+      id: socketRef.current.id,
+      name: "Anonymous",
+      walletAddress: "0x" + Math.random().toString(16).slice(2)
+    });
   };
 
   const cancelSearch = () => {
@@ -145,209 +136,19 @@ function App() {
   const makeAMove = useCallback(
     (move) => {
       try {
-        const gameCopy = new Chess(game.fen());
-        const result = gameCopy.move(move);
-        if (result) {
-          setGame(gameCopy);
-          setMoveHistory((prev) => [...prev, move]);
-          
-          if (result.captured) {
-            setCapturedPieces((prev) => ({
-              ...prev,
-              [result.color === "w" ? "white" : "black"]: [
-                ...prev[result.color === "w" ? "white" : "black"],
-                result.captured,
-              ],
-            }));
-          }
-
-          socketRef.current?.emit("send_move", { move, roomId });
-
-          // Check game end conditions
-          if (gameCopy.isCheckmate()) {
-            setGameStatus(gameCopy.turn() === "w" ? "black_wins" : "white_wins");
-          } else if (gameCopy.isDraw()) {
-            setGameStatus("draw");
-          } else if (gameCopy.isStalemate()) {
-            setGameStatus("stalemate");
-          }
-
-          return result;
-        }
+        // Send move to server - server validates and broadcasts
+        socketRef.current?.emit("make-move", { 
+          gameId: roomId,
+          move 
+        });
+        return true;
       } catch (e) {
+        console.error("Error sending move:", e);
         return null;
       }
     },
-    [game, roomId]
+    [roomId]
   );
-
-  // Get legal moves for a square and highlight them
-  const getMoveOptions = useCallback((square) => {
-    const moves = game.moves({
-      square,
-      verbose: true,
-    });
-    if (moves.length === 0) {
-      return {};
-    }
-
-    const newSquares = {};
-    moves.forEach((move) => {
-      newSquares[move.to] = {
-        background:
-          game.get(move.to) && game.get(move.to).color !== game.get(square).color
-            ? "radial-gradient(circle, rgba(255,0,0,.4) 85%, transparent 85%)"
-            : "radial-gradient(circle, rgba(0,255,0,.3) 25%, transparent 25%)",
-        borderRadius: "50%",
-      };
-    });
-    newSquares[square] = {
-      background: "rgba(255, 255, 0, 0.4)",
-    };
-    return newSquares;
-  }, [game]);
-
-  const onSquareClick = useCallback((square) => {
-    // Get current turn info
-    const currentTurn = game.turn(); // 'w' or 'b'
-    const playerTurn = playerColor === "white" ? "w" : "b";
-    const piece = game.get(square);
-
-    // If no piece is selected yet, try to select one
-    if (!moveFrom) {
-      // Can only select your own pieces on your turn
-      if (piece && piece.color === currentTurn) {
-        // Check if it's player's turn (for multiplayer)
-        if (gameStarted && gameStatus === "playing" && currentTurn !== playerTurn) {
-          return; // Not your turn in multiplayer
-        }
-        const moveOptions = getMoveOptions(square);
-        if (Object.keys(moveOptions).length > 0) {
-          setOptionSquares(moveOptions);
-          setMoveFrom(square);
-        }
-      }
-      return;
-    }
-
-    // If clicking the same square, deselect
-    if (moveFrom === square) {
-      setMoveFrom("");
-      setOptionSquares({});
-      return;
-    }
-
-    // Check if the clicked square is a valid move destination
-    const moves = game.moves({
-      square: moveFrom,
-      verbose: true,
-    });
-
-    const foundMove = moves.find((m) => m.from === moveFrom && m.to === square);
-
-    if (foundMove) {
-      // Valid move - make it
-      const moveResult = makeAMove({
-        from: moveFrom,
-        to: square,
-        promotion: "q",
-      });
-
-      if (moveResult) {
-        setMoveFrom("");
-        setOptionSquares({});
-      }
-      return;
-    }
-
-    // Not a valid move destination
-    // Check if clicking another own piece to select it instead
-    if (piece && piece.color === currentTurn) {
-      if (gameStarted && gameStatus === "playing" && currentTurn !== playerTurn) {
-        setMoveFrom("");
-        setOptionSquares({});
-        return;
-      }
-      const moveOptions = getMoveOptions(square);
-      if (Object.keys(moveOptions).length > 0) {
-        setOptionSquares(moveOptions);
-        setMoveFrom(square);
-      } else {
-        setMoveFrom("");
-        setOptionSquares({});
-      }
-    } else {
-      // Clicked on empty square or opponent's piece that's not a valid move
-      setMoveFrom("");
-      setOptionSquares({});
-    }
-  }, [game, moveFrom, playerColor, gameStarted, gameStatus, getMoveOptions, makeAMove]);
-
-  const onPieceDragBegin = (piece, sourceSquare) => {
-    const currentTurn = game.turn();
-    const playerTurn = playerColor === "white" ? "w" : "b";
-    
-    // Only allow dragging own pieces on your turn
-    const pieceColor = piece[0]; // 'w' or 'b'
-    if (pieceColor !== currentTurn) {
-      return false;
-    }
-    
-    // In multiplayer, check if it's your turn
-    if (gameStarted && gameStatus === "playing" && currentTurn !== playerTurn) {
-      return false;
-    }
-
-    const moveOptions = getMoveOptions(sourceSquare);
-    setOptionSquares(moveOptions);
-    setMoveFrom(sourceSquare);
-    return true;
-  };
-
-  const onPieceDragEnd = () => {
-    setOptionSquares({});
-    setMoveFrom("");
-  };
-
-  const onDrop = useCallback((sourceSquare, targetSquare, piece) => {
-    const currentTurn = game.turn();
-    const playerTurn = playerColor === "white" ? "w" : "b";
-    const pieceColor = piece[0];
-
-    // Only allow moving pieces of the current turn
-    if (pieceColor !== currentTurn) {
-      return false;
-    }
-
-    // In multiplayer, check if it's your turn
-    if (gameStarted && gameStatus === "playing" && currentTurn !== playerTurn) {
-      return false;
-    }
-
-    const move = makeAMove({
-      from: sourceSquare,
-      to: targetSquare,
-      promotion: "q",
-    });
-
-    setMoveFrom("");
-    setOptionSquares({});
-
-    return move !== null;
-  }, [game, playerColor, gameStarted, gameStatus, makeAMove]);
-
-  const onSquareRightClick = (square) => {
-    const colour = "rgba(255, 0, 0, 0.5)";
-    setRightClickedSquares({
-      ...rightClickedSquares,
-      [square]:
-        rightClickedSquares[square] &&
-        rightClickedSquares[square].backgroundColor === colour
-          ? undefined
-          : { backgroundColor: colour },
-    });
-  };
-
   const resetGame = () => {
     const newGame = new Chess();
     setGame(newGame);
@@ -386,7 +187,7 @@ function App() {
         sender: playerColor,
         timestamp: Date.now(),
       };
-      socketRef.current?.emit("chat_message", { roomId, message });
+      socketRef.current?.emit("chat-message", { gameId: roomId, message });
       setMessages((prev) => [...prev, message]);
       setChatInput("");
     }
@@ -442,64 +243,306 @@ function App() {
     }
   };
 
-  // Lobby screen - Find Game
-  if (!gameStarted) {
+  // Loading screen - Game found, preparing...
+  if (showGameLoading) {
     return (
-      <div className="min-h-screen bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 flex items-center justify-center p-4">
-        <div className="bg-slate-800/80 backdrop-blur-lg p-8 rounded-2xl shadow-2xl border border-slate-700 max-w-md w-full">
-          <div className="text-center mb-8">
-            <h1 className="text-5xl font-bold bg-gradient-to-r from-blue-400 via-purple-400 to-pink-400 bg-clip-text text-transparent mb-2">
-              ♛ Chess Arena
-            </h1>
-            <p className="text-slate-400">Play chess with players online</p>
-          </div>
-
-          <div className="space-y-6">
-            {!isSearching ? (
-              <button
-                className="w-full bg-gradient-to-r from-green-600 to-emerald-600 hover:from-green-500 hover:to-emerald-500 text-white font-bold py-5 px-6 rounded-xl transition-all transform hover:scale-[1.02] active:scale-[0.98] shadow-lg text-xl"
-                onClick={findGame}
-              >
-                ⚔️ Play Now
-              </button>
-            ) : (
-              <div className="text-center space-y-4">
-                <div className="flex items-center justify-center gap-3">
-                  <div className="w-4 h-4 bg-purple-500 rounded-full animate-bounce"></div>
-                  <div className="w-4 h-4 bg-purple-500 rounded-full animate-bounce" style={{ animationDelay: "0.1s" }}></div>
-                  <div className="w-4 h-4 bg-purple-500 rounded-full animate-bounce" style={{ animationDelay: "0.2s" }}></div>
-                </div>
-                <p className="text-slate-300 text-lg">
-                  {gameStatus === "waiting" ? "Waiting for opponent..." : "Finding a worthy opponent..."}
-                </p>
-                {playerColor && (
-                  <p className="text-slate-400">
-                    You will play as <span className={`font-bold ${playerColor === "white" ? "text-white" : "text-slate-900 bg-white px-2 rounded"}`}>{playerColor}</span>
-                  </p>
-                )}
-                <button
-                  className="mt-4 text-slate-400 hover:text-white underline"
-                  onClick={cancelSearch}
-                >
-                  Cancel
-                </button>
-              </div>
-            )}
-
-            <div className="border-t border-slate-700 pt-6 mt-6">
-              <p className="text-center text-slate-500 text-sm">
-                Click "Play Now" to be matched with another player automatically
-              </p>
+      <div className="min-h-screen bg-slate-900 flex items-center justify-center relative overflow-hidden">
+        {/* Animated background */}
+        <div className="absolute inset-0">
+          <div className="absolute inset-0 bg-gradient-to-br from-slate-800 via-slate-900 to-slate-800"></div>
+          <div className="absolute inset-0 opacity-20">
+            <div className="grid grid-cols-8 gap-4 p-8 h-full">
+              {Array.from({ length: 64 }).map((_, i) => (
+                <div 
+                  key={i} 
+                  className={`aspect-square rounded ${
+                    (Math.floor(i / 8) + i) % 2 === 0 ? 'bg-amber-600' : 'bg-amber-800'
+                  } animate-pulse`}
+                  style={{ animationDelay: `${i * 50}ms` }}
+                ></div>
+              ))}
             </div>
+          </div>
+        </div>
+
+        {/* Loading content */}
+        <div className="relative z-10 text-center text-white">
+          <div className="mb-8">
+            <div className="w-24 h-24 mx-auto mb-6 relative">
+              <div className="absolute inset-0 border-4 border-amber-600/30 rounded-full"></div>
+              <div className="absolute inset-0 border-4 border-transparent border-t-amber-600 rounded-full animate-spin"></div>
+              <div className="absolute inset-2 border-4 border-transparent border-t-amber-400 rounded-full animate-spin" style={{ animationDirection: 'reverse', animationDuration: '1.5s' }}></div>
+              <div className="absolute inset-0 flex items-center justify-center text-3xl">♔</div>
+            </div>
+          </div>
+          
+          <h2 className="text-4xl font-bold mb-4">Game Found!</h2>
+          <p className="text-xl text-slate-300 mb-6">Preparing your chess board...</p>
+          
+          {playerColor && (
+            <div className="inline-flex items-center gap-3 px-6 py-3 bg-slate-800/60 backdrop-blur-lg rounded-lg border border-slate-700">
+              <span className="text-slate-300">You will play as</span>
+              <span className={`px-4 py-2 rounded font-semibold ${
+                playerColor === "white" 
+                  ? "bg-white text-slate-900" 
+                  : "bg-slate-900 text-white border border-slate-600"
+              }`}>
+                {playerColor === "white" ? "♔ White" : "♚ Black"}
+              </span>
+            </div>
+          )}
+          
+          <div className="mt-8">
+            <div className="flex justify-center space-x-2">
+              <div className="w-3 h-3 bg-amber-600 rounded-full animate-bounce"></div>
+              <div className="w-3 h-3 bg-amber-600 rounded-full animate-bounce" style={{ animationDelay: '0.1s' }}></div>
+              <div className="w-3 h-3 bg-amber-600 rounded-full animate-bounce" style={{ animationDelay: '0.2s' }}></div>
+            </div>
+            <p className="text-slate-400 text-sm mt-4">Setting up pieces and board...</p>
           </div>
         </div>
       </div>
     );
   }
 
+  // Loading screen - Game found, preparing...
+  if (showGameLoading) {
+    return (
+      <div className="min-h-screen bg-slate-900 flex items-center justify-center relative overflow-hidden">
+        {/* Animated background */}
+        <div className="absolute inset-0">
+          <div className="absolute inset-0 bg-gradient-to-br from-slate-800 via-slate-900 to-slate-800"></div>
+          <div className="absolute inset-0 opacity-20">
+            <div className="grid grid-cols-8 gap-4 p-8 h-full">
+              {Array.from({ length: 64 }).map((_, i) => (
+                <div 
+                  key={i} 
+                  className={`aspect-square rounded ${
+                    (Math.floor(i / 8) + i) % 2 === 0 ? 'bg-amber-600' : 'bg-amber-800'
+                  } animate-pulse`}
+                  style={{ animationDelay: `${i * 50}ms` }}
+                ></div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Loading content */}
+        <div className="relative z-10 text-center text-white">
+          <div className="mb-8">
+            <div className="w-24 h-24 mx-auto mb-6 relative">
+              <div className="absolute inset-0 border-4 border-amber-600/30 rounded-full"></div>
+              <div className="absolute inset-0 border-4 border-transparent border-t-amber-600 rounded-full animate-spin"></div>
+              <div className="absolute inset-2 border-4 border-transparent border-t-amber-400 rounded-full animate-spin" style={{ animationDirection: 'reverse', animationDuration: '1.5s' }}></div>
+              <div className="absolute inset-0 flex items-center justify-center text-3xl">♔</div>
+            </div>
+          </div>
+          
+          <h2 className="text-4xl font-bold mb-4">Game Found!</h2>
+          <p className="text-xl text-slate-300 mb-6">Preparing your chess board...</p>
+          
+          {playerColor && (
+            <div className="inline-flex items-center gap-3 px-6 py-3 bg-slate-800/60 backdrop-blur-lg rounded-lg border border-slate-700">
+              <span className="text-slate-300">You will play as</span>
+              <span className={`px-4 py-2 rounded font-semibold ${
+                playerColor === "white" 
+                  ? "bg-white text-slate-900" 
+                  : "bg-slate-900 text-white border border-slate-600"
+              }`}>
+                {playerColor === "white" ? "♔ White" : "♚ Black"}
+              </span>
+            </div>
+          )}
+          
+          <div className="mt-8">
+            <div className="flex justify-center space-x-2">
+              <div className="w-3 h-3 bg-amber-600 rounded-full animate-bounce"></div>
+              <div className="w-3 h-3 bg-amber-600 rounded-full animate-bounce" style={{ animationDelay: '0.1s' }}></div>
+              <div className="w-3 h-3 bg-amber-600 rounded-full animate-bounce" style={{ animationDelay: '0.2s' }}></div>
+            </div>
+            <p className="text-slate-400 text-sm mt-4">Setting up pieces and board...</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Lobby screen - Find Game
+  if (!gameStarted) {
+    return (
+      <div className="min-h-screen bg-white">
+        {/* Header */}
+        <header className="bg-gradient-to-r from-slate-900 via-blue-900 to-purple-900 text-white shadow-2xl">
+          <div className="max-w-6xl mx-auto px-6 py-6">
+            <div className="flex justify-between items-center">
+              <div className="flex items-center gap-4">
+                <div className="w-12 h-12 bg-gradient-to-br from-amber-400 to-yellow-500 rounded-xl flex items-center justify-center text-white text-2xl font-bold shadow-lg">
+                  ♔
+                </div>
+                <span className="text-2xl font-bold bg-gradient-to-r from-white to-blue-200 bg-clip-text text-transparent">Chess Master</span>
+              </div>
+              <div className="flex items-center gap-4">
+                <div className="text-green-400 flex items-center gap-2 text-sm">
+                  <div className="w-2 h-2 bg-green-400 rounded-full"></div>
+                  <span>Online</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </header>
+
+        {/* Main Content */}
+        <main className="max-w-6xl mx-auto px-6 py-12">
+          {/* Hero Section */}
+          <div className="text-center mb-16">
+            <h1 className="text-6xl md:text-7xl font-bold mb-8 bg-gradient-to-r from-slate-900 via-blue-900 to-purple-900 bg-clip-text text-transparent drop-shadow-lg">
+              Professional Chess Platform
+            </h1>
+            <p className="text-2xl text-slate-700 mb-12 max-w-4xl mx-auto leading-relaxed">
+              Play competitive chess matches with players worldwide. Enhance your strategic thinking and climb the global rankings in a professional gaming environment.
+            </p>
+          </div>
+
+          {/* Game State */}
+          <div className="max-w-2xl mx-auto">
+            {!isSearching ? (
+              <div className="text-center space-y-12">
+                {/* Play Button */}
+                <button
+                  className="bg-gradient-to-r from-slate-900 via-blue-900 to-purple-900 hover:from-slate-800 hover:via-blue-800 hover:to-purple-800 text-white font-bold py-6 px-16 rounded-xl text-2xl
+                            transition-all duration-300 shadow-2xl hover:shadow-3xl transform hover:scale-105 active:scale-95"
+                  onClick={findGame}
+                >
+                  Start New Game
+                </button>
+
+                {/* Features Grid */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-8 mt-16">
+                  <div className="bg-gradient-to-br from-blue-50 to-blue-100 p-10 rounded-2xl border border-blue-200 text-center shadow-xl hover:shadow-2xl transition-all duration-300 transform hover:scale-105">
+                    <div className="w-20 h-20 bg-gradient-to-br from-blue-400 to-blue-600 rounded-2xl flex items-center justify-center mx-auto mb-6 shadow-lg">
+                      <svg className="w-10 h-10 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
+                      </svg>
+                    </div>
+                    <h3 className="text-2xl font-bold text-slate-900 mb-4">Real-time Play</h3>
+                    <p className="text-slate-700 text-lg">Instant matchmaking with players of similar skill levels worldwide</p>
+                  </div>
+                  
+                  <div className="bg-gradient-to-br from-amber-50 to-amber-100 p-10 rounded-2xl border border-amber-200 text-center shadow-xl hover:shadow-2xl transition-all duration-300 transform hover:scale-105">
+                    <div className="w-20 h-20 bg-gradient-to-br from-amber-400 to-amber-600 rounded-2xl flex items-center justify-center mx-auto mb-6 shadow-lg">
+                      <svg className="w-10 h-10 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                    </div>
+                    <h3 className="text-2xl font-bold text-slate-900 mb-4">Competitive Rankings</h3>
+                    <p className="text-slate-700 text-lg">Track your progress with comprehensive statistics and leaderboards</p>
+                  </div>
+                  
+                  <div className="bg-gradient-to-br from-green-50 to-green-100 p-10 rounded-2xl border border-green-200 text-center shadow-xl hover:shadow-2xl transition-all duration-300 transform hover:scale-105">
+                    <div className="w-20 h-20 bg-gradient-to-br from-green-400 to-green-600 rounded-2xl flex items-center justify-center mx-auto mb-6 shadow-lg">
+                      <svg className="w-10 h-10 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 8h2a2 2 0 012 2v6a2 2 0 01-2 2h-2v4l-4-4H9a1.994 1.994 0 01-2-2V10a2 2 0 012-2h2m2-4h6a2 2 0 012 2v6a2 2 0 01-2 2h-6l-4 4V8a2 2 0 012-2z" />
+                      </svg>
+                    </div>
+                    <h3 className="text-2xl font-bold text-slate-900 mb-4">Game Analysis</h3>
+                    <p className="text-slate-700 text-lg">Review and analyze your games with built-in tools and chat features</p>
+                  </div>
+                </div>
+
+                {/* Stats */}
+                <div className="border-t border-slate-200 pt-12">
+                  <div className="grid grid-cols-3 gap-8 text-center">
+                    <div>
+                      <div className="text-3xl font-bold text-slate-900">1,247</div>
+                      <div className="text-slate-600 text-sm mt-1">Active Players</div>
+                    </div>
+                    <div>
+                      <div className="text-3xl font-bold text-slate-900">8,234</div>
+                      <div className="text-slate-600 text-sm mt-1">Games Today</div>
+                    </div>
+                    <div>
+                      <div className="text-3xl font-bold text-slate-900">99.9%</div>
+                      <div className="text-slate-600 text-sm mt-1">Uptime</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              /* Searching State */
+              <div className="bg-slate-50 border border-slate-200 p-12 rounded-lg text-center">
+                <div className="space-y-6">
+                  {/* Loading Animation */}
+                  <div className="flex justify-center">
+                    <div className="w-16 h-16 border-4 border-slate-200 border-t-slate-900 rounded-full animate-spin"></div>
+                  </div>
+
+                  <div>
+                    <h2 className="text-2xl font-semibold text-slate-900 mb-3">
+                      {gameStatus === "waiting" ? "Waiting for Opponent" : "Finding Match"}
+                    </h2>
+                    <p className="text-slate-600 mb-6">
+                      {gameStatus === "waiting" 
+                        ? "Another player will join the game shortly." 
+                        : "Connecting you with a suitable opponent..."
+                      }
+                    </p>
+
+                    {playerColor && (
+                      <div className="inline-flex items-center gap-3 px-6 py-3 bg-white border border-slate-200 rounded-lg">
+                        <span className="text-slate-600">Assigned Color:</span>
+                        <span className={`px-3 py-1 rounded font-semibold ${
+                          playerColor === "white" 
+                            ? "bg-slate-100 text-slate-900" 
+                            : "bg-slate-900 text-white"
+                        }`}>
+                          {playerColor === "white" ? "White" : "Black"}
+                        </span>
+                      </div>
+                    )}
+
+                    <button
+                      className="mt-6 text-slate-600 hover:text-slate-900 underline"
+                      onClick={cancelSearch}
+                    >
+                      Cancel Search
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </main>
+
+        {/* Footer */}
+        <footer className="bg-slate-100 border-t border-slate-200 mt-16">
+          <div className="max-w-6xl mx-auto px-6 py-8 text-center">
+            <p className="text-slate-600 text-sm">
+              Professional chess platform • Secure connections • Fair play guaranteed
+            </p>
+          </div>
+        </footer>
+      </div>
+    );
+  }
+
   // Game screen
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 p-4">
+    <div className="min-h-screen bg-gradient-to-br from-purple-900 via-blue-900 to-indigo-900 p-6 animate-fadeInGame">
+      <style jsx>{`
+        @keyframes fadeInGame {
+          from {
+            opacity: 0;
+            transform: scale(0.95);
+          }
+          to {
+            opacity: 1;
+            transform: scale(1);
+          }
+        }
+        .animate-fadeInGame {
+          animation: fadeInGame 0.8s ease-out;
+        }
+      `}</style>
       <div className="max-w-7xl mx-auto">
         {/* Header */}
         <div className="text-center mb-6">
@@ -615,25 +658,14 @@ function App() {
           {/* Center - Chessboard */}
           <div className="lg:col-span-2 flex items-center justify-center">
             <div className="w-full max-w-[600px] bg-slate-800/80 backdrop-blur p-4 rounded-2xl shadow-2xl border border-slate-700">
-              <Chessboard
-                id="PlayableBoard"
+              <ChessBoard
                 position={game.fen()}
-                onPieceDrop={onDrop}
-                onSquareClick={onSquareClick}
-                onSquareRightClick={onSquareRightClick}
-                onPieceDragBegin={onPieceDragBegin}
-                onPieceDragEnd={onPieceDragEnd}
-                boardOrientation={playerColor || "white"}
-                customBoardStyle={{
-                  borderRadius: "8px",
-                  boxShadow: "0 10px 40px rgba(0, 0, 0, 0.4)",
+                playerColor={playerColor}
+                moveHistory={moveHistory}
+                onMove={makeAMove}
+                onGameEnd={(winner, reason, finalBoard, moveHistory) => {
+                  setGameStatus(`game_over_${reason}`);
                 }}
-                customSquareStyles={optionSquares}
-                customDarkSquareStyle={{ backgroundColor: "#7c3aed" }}
-                customLightSquareStyle={{ backgroundColor: "#c4b5fd" }}
-                animationDuration={200}
-                arePiecesDraggable={true}
-                areArrowsAllowed={true}
               />
             </div>
           </div>

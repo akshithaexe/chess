@@ -15,6 +15,7 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
+    "chess.js": "^1.4.0",
     "express": "^4.22.1",
     "socket.io": "^4.8.3",
     "uuid": "^9.0.1"
